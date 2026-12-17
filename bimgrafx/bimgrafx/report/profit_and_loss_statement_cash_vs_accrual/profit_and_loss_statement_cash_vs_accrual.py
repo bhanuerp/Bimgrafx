@@ -26,6 +26,63 @@ from erpnext.accounts.report.financial_statements import (
 # CASH BASIS GL FETCH
 # ─────────────────────────────────────────────────────────────────────────────
 
+# GL amount fields that must be scaled when an invoice is only part paid.
+SCALED_FIELDS = (
+    "debit",
+    "credit",
+    "debit_in_account_currency",
+    "credit_in_account_currency",
+)
+
+
+def _get_invoice_totals(allocation_rows):
+    """
+    Return {invoice_no: base_grand_total} for every Sales / Purchase Invoice
+    referenced by the given Payment Entry Reference rows.
+
+    base_grand_total is used (not grand_total) so the denominator is in company
+    currency, matching the debit/credit figures on the GL rows we scale.
+    """
+    invoice_totals = {}
+
+    sales_invoices = sorted({
+        r.invoice_no for r in allocation_rows
+        if r.invoice_doctype == "Sales Invoice"
+    })
+    purchase_invoices = sorted({
+        r.invoice_no for r in allocation_rows
+        if r.invoice_doctype == "Purchase Invoice"
+    })
+
+    if sales_invoices:
+        placeholders = ", ".join(["%s"] * len(sales_invoices))
+        for row in frappe.db.sql(
+            f"""
+            SELECT name, base_grand_total
+            FROM `tabSales Invoice`
+            WHERE name IN ({placeholders})
+            """,
+            sales_invoices,
+            as_dict=True,
+        ):
+            invoice_totals[row.name] = flt(row.base_grand_total)
+
+    if purchase_invoices:
+        placeholders = ", ".join(["%s"] * len(purchase_invoices))
+        for row in frappe.db.sql(
+            f"""
+            SELECT name, base_grand_total
+            FROM `tabPurchase Invoice`
+            WHERE name IN ({placeholders})
+            """,
+            purchase_invoices,
+            as_dict=True,
+        ):
+            invoice_totals[row.name] = flt(row.base_grand_total)
+
+    return invoice_totals
+
+
 def _set_gl_entries_cash(
     company,
     from_date,
@@ -37,39 +94,41 @@ def _set_gl_entries_cash(
     ignore_closing_entries=False,
 ):
     """
-    CASH BASIS: Income/Expense is recognised on the date cash actually moves.
+    CASH BASIS: Income / Expense is recognised when cash actually moves, and
+    only for the AMOUNT that actually moved.
 
-    KEY FIX — Cross-year payments:
-    ───────────────────────────────
-    Invoice raised 2022, Payment received 2023.
+    Two problems this solves
+    ────────────────────────
+    1. Cross-year payments.
+       Invoice raised 2022, payment received 2023. Filtering GL rows by their
+       own posting_date puts the income in 2022, or drops it entirely when the
+       report covers 2023. Fix: re-date invoice rows to the payment date.
 
-    Old bug: fetched invoice GL rows and filtered by posting_date >= from_date.
-             Invoice GL row has posting_date = 2022. So when filtering for 2023,
-             the row is excluded → income shows as ZERO in 2023. WRONG.
+    2. Partial payments.  ← the bug this revision fixes
+       Invoice ₹100, customer pays ₹25. Re-dating alone still recognises the
+       full ₹100. Fix: scale each invoice GL row by
+           allocated_amount / invoice base_grand_total
+       and emit ONE scaled row per payment allocation, each on its own payment
+       date. ₹25 in Jan and ₹75 in Mar therefore land in Jan and Mar
+       respectively, and an unpaid balance is never recognised.
 
-    Correct: For invoice-linked GL entries, REPLACE posting_date with the
-             Payment Entry's posting_date (2023). This way the income appears
-             in the period when cash was actually received, not when billed.
-
-    How it works:
-    ─────────────
-    Step 1a — Find Payment Entry / Journal Entry vouchers that touched Bank/Cash
-              within the requested date range.
-    Step 1b — From those Payment Entries, find linked invoices via
-              Payment Entry Reference table. Also record the payment_date
-              for each invoice so we can stamp it onto the GL rows.
-    Step 1c — Combine all voucher_nos (payments + invoices).
-    Step 2  — Fetch Income/Expense GL entries for all vouchers WITHOUT
-              the from_date filter (we need old invoice rows too).
-    Step 3  — For each GL row that belongs to an invoice voucher,
-              override posting_date → payment_date before returning.
-              Then filter by date in Python after the override.
+    Flow
+    ────
+    Step 1a — Vouchers that touched a Bank/Cash account in range.
+    Step 1b — Invoices those Payment Entries settled, with the proportion of
+              each invoice covered and the date it was covered on.
+    Step 1c — Combine cash vouchers + the invoices they settled.
+    Step 2  — Fetch Income/Expense GL rows for all of those vouchers, WITHOUT
+              a from_date filter (old invoice rows are needed).
+    Step 3  — Replace each invoice row with its scaled, re-dated copies; pass
+              other rows through unchanged. Date filtering happens here, after
+              re-dating.
 
     Uses ONLY %s positional params — no %(key)s dict style.
     """
 
     # ─────────────────────────────────────────────────────────────────────────
-    # STEP 1a — Find vouchers that touched Bank/Cash in the date range
+    # STEP 1a — Vouchers that touched Bank/Cash within the date range
     # ─────────────────────────────────────────────────────────────────────────
     step1_values = [company, to_date]
     from_cond_step1 = ""
@@ -105,58 +164,81 @@ def _set_gl_entries_cash(
     if not cash_rows:
         return gl_entries_by_account
 
-    # Map: voucher_no → payment_date (for direct JE/Payment vouchers)
+    # voucher_no → payment_date, for vouchers that moved cash directly
     payment_date_map = {r.voucher_no: r.payment_date for r in cash_rows}
 
-    cash_voucher_nos  = list(payment_date_map.keys())
-    payment_entry_nos = [r.voucher_no for r in cash_rows if r.voucher_type == "Payment Entry"]
+    cash_voucher_nos = list(payment_date_map.keys())
+    payment_entry_nos = [
+        r.voucher_no for r in cash_rows if r.voucher_type == "Payment Entry"
+    ]
 
     # ─────────────────────────────────────────────────────────────────────────
-    # STEP 1b — Find invoices settled by those Payment Entries
-    #           Record invoice_name → payment_date mapping
+    # STEP 1b — Invoices settled by those Payment Entries, and by how much
+    #
+    #   invoice_allocations: invoice_no -> [ {payment_date, ratio}, ... ]
+    #   ratio = allocated_amount / invoice base_grand_total
+    #
+    #   One entry PER ALLOCATION, not per invoice, so that two part payments in
+    #   different periods are recognised in their own periods.
+    #
+    #   'Journal Entry' is deliberately NOT a reference_doctype here. A JE that
+    #   moved cash is already in cash_voucher_nos and its own income rows are
+    #   picked up directly in Step 3; scaling it as well would double count.
     # ─────────────────────────────────────────────────────────────────────────
-    # invoice_payment_date_map: invoice voucher_no → payment_date
-    invoice_payment_date_map = {}
+    invoice_allocations = {}
 
     if payment_entry_nos:
         pe_placeholders = ", ".join(["%s"] * len(payment_entry_nos))
-        invoice_rows = frappe.db.sql(
+        allocation_rows = frappe.db.sql(
             f"""
             SELECT
-                per.reference_name  AS invoice_no,
-                per.parent          AS payment_entry_no
+                per.reference_name    AS invoice_no,
+                per.reference_doctype AS invoice_doctype,
+                per.parent            AS payment_entry_no,
+                per.allocated_amount  AS allocated_amount
             FROM `tabPayment Entry Reference` per
             WHERE per.parent IN ({pe_placeholders})
-              AND per.reference_doctype IN (
-                  'Sales Invoice',
-                  'Purchase Invoice',
-                  'Journal Entry'
-              )
+              AND per.docstatus = 1
+              AND per.reference_doctype IN ('Sales Invoice', 'Purchase Invoice')
+              AND IFNULL(per.allocated_amount, 0) != 0
             """,
             payment_entry_nos,
             as_dict=True,
         )
-        for row in invoice_rows:
-            # Use the payment entry's date for this invoice
-            pay_date = payment_date_map.get(row.payment_entry_no)
-            if pay_date:
-                # If same invoice paid by multiple payments, use latest payment date
-                existing = invoice_payment_date_map.get(row.invoice_no)
-                if not existing or pay_date > existing:
-                    invoice_payment_date_map[row.invoice_no] = pay_date
+
+        if allocation_rows:
+            invoice_totals = _get_invoice_totals(allocation_rows)
+
+            for row in allocation_rows:
+                pay_date = payment_date_map.get(row.payment_entry_no)
+                if not pay_date:
+                    continue
+
+                invoice_total = invoice_totals.get(row.invoice_no)
+                if not invoice_total:
+                    # Zero-total or missing invoice: cannot apportion safely.
+                    continue
+
+                ratio = flt(row.allocated_amount) / invoice_total
+                if ratio <= 0:
+                    continue
+
+                invoice_allocations.setdefault(row.invoice_no, []).append(
+                    frappe._dict({"payment_date": pay_date, "ratio": ratio})
+                )
 
     # ─────────────────────────────────────────────────────────────────────────
-    # STEP 1c — Combine: cash vouchers + their linked invoices
+    # STEP 1c — Combine: cash vouchers + the invoices they settled
     # ─────────────────────────────────────────────────────────────────────────
-    all_voucher_nos = list(set(cash_voucher_nos + list(invoice_payment_date_map.keys())))
+    all_voucher_nos = list(set(cash_voucher_nos + list(invoice_allocations.keys())))
 
     if not all_voucher_nos:
         return gl_entries_by_account
 
     # ─────────────────────────────────────────────────────────────────────────
-    # STEP 2 — Fetch Income/Expense GL entries for ALL vouchers
-    #          NOTE: No from_date filter here — we need 2022 invoice rows too.
-    #          We will apply date filtering in Python after overriding dates.
+    # STEP 2 — Income/Expense GL rows for ALL of those vouchers
+    #          No from_date filter: old invoice rows are needed so they can be
+    #          re-dated in Step 3. Filtering happens there instead.
     # ─────────────────────────────────────────────────────────────────────────
     voucher_placeholders = ", ".join(["%s"] * len(all_voucher_nos))
 
@@ -166,8 +248,8 @@ def _set_gl_entries_cash(
 
     opening_condition = ""
     finance_book_cond = ""
-    cost_center_cond  = ""
-    project_cond      = ""
+    cost_center_cond = ""
+    project_cond = ""
 
     if ignore_closing_entries:
         opening_condition = " AND gl.voucher_type != 'Period Closing Voucher'"
@@ -227,20 +309,43 @@ def _set_gl_entries_cash(
     )
 
     # ─────────────────────────────────────────────────────────────────────────
-    # STEP 3 — Override posting_date for invoice GL rows → use payment_date
-    #          Then apply from_date filter in Python after the override
+    # STEP 3 — Apportion invoice rows by how much cash was actually received
+    #
+    #   An invoice row is REPLACED by one scaled copy per allocation, each
+    #   dated to its own payment. ₹100 invoice with ₹25 received produces one
+    #   row of ₹25 on the receipt date; the unpaid ₹75 is not recognised.
+    #
+    #   Non-invoice rows (direct cash income, JE postings, Payment Entry
+    #   deductions such as write-off or TDS) pass through unchanged — they are
+    #   already cash movements on their own date.
     # ─────────────────────────────────────────────────────────────────────────
     filtered_entries = []
-    for entry in gl_entries:
-        # If this GL row belongs to an invoice that was paid, override its date
-        if entry.voucher_no in invoice_payment_date_map:
-            entry.posting_date = invoice_payment_date_map[entry.voucher_no]
 
-        # Now apply the from_date filter (after date override)
-        if from_date and entry.posting_date < from_date:
+    for entry in gl_entries:
+        allocations = invoice_allocations.get(entry.voucher_no)
+
+        if not allocations:
+            if from_date and entry.posting_date < from_date:
+                continue
+            filtered_entries.append(entry)
             continue
 
-        filtered_entries.append(entry)
+        for allocation in allocations:
+            if from_date and allocation.payment_date < from_date:
+                continue
+            if to_date and allocation.payment_date > to_date:
+                continue
+
+            scaled = frappe._dict(entry.copy())
+            scaled.posting_date = allocation.payment_date
+
+            for field in SCALED_FIELDS:
+                scaled[field] = flt(entry.get(field)) * allocation.ratio
+
+            if not (scaled.debit or scaled.credit):
+                continue
+
+            filtered_entries.append(scaled)
 
     # ── presentation currency conversion ─────────────────────────────────────
     if filters and filters.get("presentation_currency"):
@@ -486,40 +591,40 @@ def get_report_summary(
         for period in period_list:
             key = period if consolidated else period.key
             if income:
-                net_income  += income[-2].get(key)  or 0.0
+                net_income += income[-2].get(key) or 0.0
             if expense:
                 net_expense += expense[-2].get(key) or 0.0
             if net_profit_loss:
-                net_profit  += net_profit_loss.get(key) or 0.0
+                net_profit += net_profit_loss.get(key) or 0.0
 
     if len(period_list) == 1 and periodicity == "Yearly":
-        profit_label  = _("Profit This Year")
-        income_label  = _("Total Income This Year")
+        profit_label = _("Profit This Year")
+        income_label = _("Total Income This Year")
         expense_label = _("Total Expense This Year")
     else:
-        profit_label  = _("Net Profit")
-        income_label  = _("Total Income")
+        profit_label = _("Net Profit")
+        income_label = _("Total Income")
         expense_label = _("Total Expense")
 
     return [
         {
-            "value":    net_income,
-            "label":    income_label,
+            "value": net_income,
+            "label": income_label,
             "datatype": "Currency",
             "currency": currency,
         },
         {
-            "value":    net_expense,
-            "label":    expense_label,
+            "value": net_expense,
+            "label": expense_label,
             "datatype": "Currency",
             "currency": currency,
         },
         {
-            "value":     net_profit,
+            "value": net_profit,
             "indicator": "Green" if net_profit > 0 else "Red",
-            "label":     profit_label,
-            "datatype":  "Currency",
-            "currency":  currency,
+            "label": profit_label,
+            "datatype": "Currency",
+            "currency": currency,
         },
     ], net_profit
 
@@ -533,18 +638,18 @@ def get_net_profit_loss(
 ):
     total = 0
     net_profit_loss = {
-        "account_name":     "'" + _("Profit for the year") + "'",
-        "account":          "'" + _("Profit for the year") + "'",
+        "account_name": "'" + _("Profit for the year") + "'",
+        "account": "'" + _("Profit for the year") + "'",
         "warn_if_negative": True,
-        "currency":         currency
+        "currency": currency
             or frappe.get_cached_value("Company", company, "default_currency"),
     }
 
     has_value = False
 
     for period in period_list:
-        key           = period if consolidated else period.key
-        total_income  = flt(income[-2][key],  3) if income  else 0
+        key = period if consolidated else period.key
+        total_income = flt(income[-2][key], 3) if income else 0
         total_expense = flt(expense[-2][key], 3) if expense else 0
 
         net_profit_loss[key] = total_income - total_expense
@@ -581,16 +686,16 @@ def get_chart_data(
 
     datasets = []
     if income_data:
-        datasets.append({"name": _("Income"),          "values": income_data})
+        datasets.append({"name": _("Income"), "values": income_data})
     if expense_data:
-        datasets.append({"name": _("Expense"),         "values": expense_data})
+        datasets.append({"name": _("Expense"), "values": expense_data})
     if net_profit:
         datasets.append({"name": _("Net Profit/Loss"), "values": net_profit})
 
-    chart             = {"data": {"labels": labels, "datasets": datasets}}
-    chart["type"]     = "bar" if not filters.accumulated_values else "line"
-    chart["fieldtype"]= "Currency"
-    chart["options"]  = "currency"
+    chart = {"data": {"labels": labels, "datasets": datasets}}
+    chart["type"] = "bar" if not filters.accumulated_values else "line"
+    chart["fieldtype"] = "Currency"
+    chart["options"] = "currency"
     chart["currency"] = currency
 
     return chart
